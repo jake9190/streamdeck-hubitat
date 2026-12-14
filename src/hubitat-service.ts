@@ -7,6 +7,8 @@ type DeviceEventCallback = (event: HubitatDeviceEvent) => void;
 const MIN_RECONNECT_DELAY = 2000;
 const MAX_RECONNECT_DELAY = 30000;
 const HEARTBEAT_TIMEOUT = 90000;
+const CONNECTION_TIMEOUT = 10000;
+const STABLE_CONNECTION_DELAY = 1000;
 
 /**
  * Manages the WebSocket connection to Hubitat's event socket and provides
@@ -21,14 +23,18 @@ const HEARTBEAT_TIMEOUT = 90000;
  */
 class HubitatService {
 	private ws: WebSocket | null = null;
-	private hostname = "";
+	private connection: {
+		hostname: string;
+		username: string;
+		password: string;
+		controller: AbortController;
+	} | null = null;
 	private reconnectDelay = MIN_RECONNECT_DELAY;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
-	private intentionalClose = false;
 	private hasConnectedBefore = false;
 	private listeners: DeviceEventCallback[] = [];
-	private reconnectListeners: (() => void)[] = [];
+	private reconnectListeners: (() => Promise<void>)[] = [];
 
 	/** Register a callback for device events from the Hubitat WebSocket. */
 	onDeviceEvent(callback: DeviceEventCallback): void {
@@ -36,38 +42,90 @@ class HubitatService {
 	}
 
 	/** Register a callback that fires when the WebSocket reconnects after a drop. */
-	onReconnect(callback: () => void): void {
+	onReconnect(callback: () => Promise<void>): void {
 		this.reconnectListeners.push(callback);
 	}
 
 	/** Connect (or reconnect) to the Hubitat event socket. */
-	connect(hostname: string): void {
-		this.hostname = hostname;
-		this.disconnect();
-		this.intentionalClose = false;
+	connect(settings: GlobalSettings): void {
+		const hostname = settings.hostname;
+		if (!hostname || !settings.access_token) {
+			this.disconnect();
+			return;
+		}
+		const username = settings.hubUsername ?? "";
+		const password = settings.hubPassword ?? "";
+		if (this.connection?.hostname === hostname && this.connection.username === username && this.connection.password === password) {
+			return;
+		}
 
+		this.disconnect();
+		this.connection = { hostname, username, password, controller: new AbortController() };
+		this.reconnectDelay = MIN_RECONNECT_DELAY;
+		void this.openEventSocket();
+	}
+
+	private async openEventSocket(): Promise<void> {
+		const connection = this.connection;
+		if (!connection) return;
+		const { hostname, username, password, controller } = connection;
 		try {
 			const url = new URL(hostname);
-			const wsProtocol = url.protocol === "https:" ? "wss:" : "ws:";
-			const wsUrl = `${wsProtocol}//${url.hostname}${url.port ? ":" + url.port : ""}/eventsocket`;
+			const wsUrl = new URL("/eventsocket", url.origin);
+			wsUrl.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+			let cookie: string | undefined;
+			if (username && password) {
+				const response = await fetch(new URL("/login", url.origin), {
+					method: "POST",
+					body: new URLSearchParams({ username, password }),
+					redirect: "manual",
+					signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CONNECTION_TIMEOUT)]),
+				});
+				cookie = response.headers.getSetCookie()
+					.map((header) => header.split(";", 1)[0])
+					.find((pair) => pair.startsWith("HUBSESSION=") && pair.length > "HUBSESSION=".length);
+				await response.body?.cancel();
+				if (controller.signal.aborted) return;
+				if (response.status === 429 || response.status >= 500) {
+					streamDeck.logger.warn(`HubitatService: hub login temporarily unavailable (HTTP ${response.status})`);
+					this.scheduleReconnect();
+					return;
+				}
+				if (response.status < 300 || response.status >= 400 || !cookie) {
+					streamDeck.logger.warn("HubitatService: hub login failed; check the hub username and password in Global Settings");
+					return;
+				}
+			}
 
 			streamDeck.logger.info(`HubitatService: connecting to ${wsUrl}`);
-			this.ws = new WebSocket(wsUrl);
+			const ws = new WebSocket(wsUrl, {
+				handshakeTimeout: CONNECTION_TIMEOUT,
+				headers: cookie ? { Cookie: cookie } : undefined,
+			});
+			this.ws = ws;
+			let stableTimer: ReturnType<typeof setTimeout> | undefined;
 
-			this.ws.on("open", () => {
-				streamDeck.logger.info("HubitatService: WebSocket connected");
-				this.reconnectDelay = MIN_RECONNECT_DELAY;
+			ws.on("open", () => {
+				if (this.ws !== ws) return;
 				this.resetHeartbeat();
-				if (this.hasConnectedBefore) {
-					streamDeck.logger.info("HubitatService: reconnected — firing reconnect listeners");
-					for (const listener of this.reconnectListeners) {
-						listener();
+				// Hubitat can accept the upgrade and immediately close an unauthorized socket.
+				stableTimer = setTimeout(() => {
+					if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+					streamDeck.logger.info("HubitatService: WebSocket connected");
+					this.reconnectDelay = MIN_RECONNECT_DELAY;
+					if (this.hasConnectedBefore) {
+						for (const listener of this.reconnectListeners) {
+							void listener().catch((err: unknown) => {
+								streamDeck.logger.warn(`HubitatService: reconnect refresh failed: ${err}`);
+							});
+						}
 					}
-				}
-				this.hasConnectedBefore = true;
+					this.hasConnectedBefore = true;
+				}, STABLE_CONNECTION_DELAY);
 			});
 
-			this.ws.on("message", (raw: WebSocket.RawData) => {
+			ws.on("message", (raw: WebSocket.RawData) => {
+				if (this.ws !== ws) return;
 				this.resetHeartbeat();
 				try {
 					const event = JSON.parse(raw.toString()) as HubitatDeviceEvent;
@@ -79,42 +137,44 @@ class HubitatService {
 				}
 			});
 
-			this.ws.on("close", () => {
-				streamDeck.logger.info("HubitatService: WebSocket closed");
+			ws.on("close", (code: number, reason: Buffer) => {
+				clearTimeout(stableTimer);
+				if (this.ws !== ws) return;
+				this.ws = null;
 				this.clearHeartbeat();
-				if (!this.intentionalClose) {
-					this.scheduleReconnect();
+				streamDeck.logger.info(`HubitatService: WebSocket closed (${code}${reason.length ? ` ${reason}` : ""})`);
+				if (code === 1008 && !cookie) {
+					streamDeck.logger.warn("HubitatService: event socket requires a hub login; enter the hub username and password in Global Settings");
+					return;
 				}
+				this.scheduleReconnect();
 			});
 
-			this.ws.on("error", (err: Error) => {
+			ws.on("error", (err: Error) => {
+				if (this.ws !== ws) return;
 				streamDeck.logger.error(`HubitatService: WebSocket error: ${err.message}`);
 				// The 'close' event will follow, which triggers reconnect.
 			});
 		} catch (err) {
-			streamDeck.logger.error(`HubitatService: failed to create WebSocket: ${err}`);
+			if (controller.signal.aborted) return;
+			streamDeck.logger.error(`HubitatService: failed to open event socket: ${err}`);
 			this.scheduleReconnect();
 		}
 	}
 
 	/** Cleanly disconnect from the Hubitat event socket. */
 	disconnect(): void {
-		this.intentionalClose = true;
+		this.connection?.controller.abort();
+		this.connection = null;
 		this.clearHeartbeat();
 		this.clearReconnectTimer();
 
-		if (this.ws) {
-			try {
-				this.ws.removeAllListeners();
-				if (this.ws.readyState === WebSocket.OPEN) {
-					this.ws.close();
-				} else if (this.ws.readyState === WebSocket.CONNECTING) {
-					this.ws.terminate();
-				}
-			} catch {
-				// Ignore close errors on cleanup
-			}
-			this.ws = null;
+		const ws = this.ws;
+		this.ws = null;
+		if (ws?.readyState === WebSocket.OPEN) {
+			ws.close();
+		} else if (ws?.readyState === WebSocket.CONNECTING) {
+			ws.terminate();
 		}
 	}
 
@@ -236,9 +296,8 @@ class HubitatService {
 
 		streamDeck.logger.info(`HubitatService: reconnecting in ${delay}ms`);
 		this.reconnectTimer = setTimeout(() => {
-			if (this.hostname) {
-				this.connect(this.hostname);
-			}
+			this.reconnectTimer = null;
+			void this.openEventSocket();
 		}, delay);
 	}
 

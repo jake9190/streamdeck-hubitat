@@ -36,6 +36,18 @@
 			<label>Access Token</label>
 			<input type="text" id="access_token" placeholder="Your Maker API access token" />
 		</div>
+		<form id="hubLoginForm">
+			<div class="hint">Enter your local hub login if Hub Login Security is enabled.</div>
+			<div class="field">
+				<label for="hubUsername">Hub Username</label>
+				<input type="text" id="hubUsername" autocomplete="username" />
+			</div>
+			<div class="field">
+				<label for="hubPassword">Hub Password</label>
+				<input type="password" id="hubPassword" autocomplete="current-password" />
+			</div>
+			<button type="submit">Save Hub Login</button>
+		</form>
 	</details>
 
 	<details open>
@@ -161,7 +173,7 @@
 
 			websocket.onmessage = function(evt) {
 				const data = JSON.parse(evt.data);
-				debugLog('[PI] Event: ' + data.event + ' ' + JSON.stringify(data).substring(0, 200));
+				debugLog('[PI] Event: ' + data.event);
 
 				switch (data.event) {
 					case "didReceiveGlobalSettings":
@@ -198,8 +210,29 @@
 
 		// --- Settings persistence ---
 
-		function saveGlobalSettings() {
-			globalSettings.hostname = document.getElementById('hostname').value;
+		function hubOrigin(url) {
+			try {
+				return new URL(url).origin;
+			} catch {
+				return '';
+			}
+		}
+
+		function saveGlobalSettings(saveLogin = false) {
+			const hostname = document.getElementById('hostname').value.trim();
+			if (hubOrigin(hostname) !== hubOrigin(globalSettings.hostname)) {
+				delete globalSettings.hubUsername;
+				delete globalSettings.hubPassword;
+				if (!saveLogin) {
+					document.getElementById('hubUsername').value = '';
+					document.getElementById('hubPassword').value = '';
+				}
+			}
+			if (saveLogin) {
+				globalSettings.hubUsername = document.getElementById('hubUsername').value.trim();
+				globalSettings.hubPassword = document.getElementById('hubPassword').value;
+			}
+			globalSettings.hostname = hostname;
 			globalSettings.access_token = document.getElementById('access_token').value;
 			if (websocket && websocket.readyState === WebSocket.OPEN) {
 				const msg = {
@@ -207,7 +240,6 @@
 					context: piUUID,
 					payload: globalSettings
 				};
-				debugLog('[PI] Sending setGlobalSettings: ' + JSON.stringify(msg));
 				websocket.send(JSON.stringify(msg));
 			}
 		}
@@ -250,6 +282,8 @@
 		function loadGlobalSettingsUI() {
 			document.getElementById('hostname').value = globalSettings.hostname || '';
 			document.getElementById('access_token').value = globalSettings.access_token || '';
+			document.getElementById('hubUsername').value = globalSettings.hubUsername || '';
+			document.getElementById('hubPassword').value = globalSettings.hubPassword || '';
 		}
 
 		function loadActionSettingsUI() {
@@ -287,8 +321,12 @@
 
 		// --- Event listeners for inputs ---
 
-		document.getElementById('hostname').addEventListener('change', saveGlobalSettings);
-		document.getElementById('access_token').addEventListener('change', saveGlobalSettings);
+		document.getElementById('hostname').addEventListener('change', () => saveGlobalSettings());
+		document.getElementById('access_token').addEventListener('change', () => saveGlobalSettings());
+		document.getElementById('hubLoginForm').addEventListener('submit', (event) => {
+			event.preventDefault();
+			saveGlobalSettings(true);
+		});
 		document.getElementById('deviceSelect').addEventListener('change', function() {
 			debugLog('[PI] deviceSelect changed to: ' + this.value);
 			saveActionSettings();

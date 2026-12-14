@@ -42,6 +42,8 @@ You should see the new category in the Stream Deck App
 Drag an action button to a free button slot. Configure the button with the `API URL` of your hubitat. Paste in your `access_token` from the Maker API.
 Click away from the input field and if everything has been setup properly, the list of devices should populate. Select the device you want to control and give it a name.
 
+If Hub Login Security is enabled, enter your local hub username and password in **Global Settings** and click **Save Hub Login** to enable live updates. Stream Deck stores these credentials in the plugin's local settings. Use an HTTPS API URL if your hub has HTTPS configured.
+
 ![](resources/readme/global_settings.png)
 
 ## Building from Source

@@ -5,6 +5,8 @@ export interface GlobalSettings {
 	[key: string]: JsonValue;
 	hostname: string;
 	access_token: string;
+	hubUsername?: string;
+	hubPassword?: string;
 }
 
 /** Icon set used by the Toggle Switch action. */

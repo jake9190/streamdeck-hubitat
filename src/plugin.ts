@@ -22,10 +22,9 @@ streamDeck.actions.registerAction(new WeatherCurrent());
 streamDeck.settings.onDidReceiveGlobalSettings<GlobalSettings>((ev: DidReceiveGlobalSettingsEvent<GlobalSettings>) => {
 	const settings = ev.settings;
 	setGlobalSettings(settings);
+	hubitatService.connect(settings);
 
 	if (settings.hostname && settings.access_token) {
-		hubitatService.connect(settings.hostname);
-
 		// Push updated device list to PI if it's open
 		hubitatService.getDevices(settings.hostname, settings.access_token).then(async (devices) => {
 			try {
@@ -202,7 +201,7 @@ streamDeck.connect().then(async () => {
 	setGlobalSettings(settings);
 	if (settings.hostname && settings.access_token) {
 		streamDeck.logger.info(`[startup] Connecting to Hubitat: ${settings.hostname}`);
-		hubitatService.connect(settings.hostname);
+		hubitatService.connect(settings);
 	} else {
 		streamDeck.logger.info("[startup] No global settings configured yet");
 	}
