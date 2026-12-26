@@ -73,7 +73,11 @@ This plugin is built with the [Stream Deck SDK v6](https://docs.elgato.com/strea
 
 ### Reconnection
 
-The plugin maintains a persistent WebSocket connection to Hubitat's event socket for real-time device state updates. A heartbeat watchdog automatically detects stale connections (e.g., after sleep/wake) and reconnects with exponential backoff.
+All buttons share one event socket. After 60 seconds without events or a pong, the plugin sends a WebSocket ping. If another 30 seconds pass without a pong or event, it reconnects with exponential backoff.
+
+The plugin keeps the hub session cookie in memory across reconnects. It logs in again when the hub rejects the session, the hub URL or credentials change, or the plugin restarts. If the hub rejects a fresh session, the plugin waits five minutes before trying again. HTTP 429 responses delay retries for the hub's `Retry-After` interval, with a five-minute fallback. Restarting the plugin clears these timers.
+
+Run `npm test` with Node.js 24 to test reconnection against a local mock hub.
 
 # Support
 Please use GitHub Issues for bugs or feature requests. Join me on my [Discord Server](https://discord.gg/J5tSRCMNbz) if you have any questions.

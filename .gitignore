@@ -1,4 +1,5 @@
 .DS_Store
 .idea
 node_modules/
+/logs/streamdeck-hubitat.*.log
 com.jake.hubitat.sdPlugin/bin/

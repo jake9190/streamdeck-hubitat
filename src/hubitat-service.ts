@@ -6,9 +6,18 @@ type DeviceEventCallback = (event: HubitatDeviceEvent) => void;
 
 const MIN_RECONNECT_DELAY = 2000;
 const MAX_RECONNECT_DELAY = 30000;
-const HEARTBEAT_TIMEOUT = 90000;
+const PING_INTERVAL = 60000;
+const PONG_TIMEOUT = 30000;
+const LOGIN_COOLDOWN = 5 * 60 * 1000;
 const CONNECTION_TIMEOUT = 10000;
 const STABLE_CONNECTION_DELAY = 1000;
+
+function retryDelay(header: string | null): number {
+	const value = header?.trim();
+	if (!value) return LOGIN_COOLDOWN;
+	const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+	return Number.isFinite(delay) && delay >= 0 ? delay : LOGIN_COOLDOWN;
+}
 
 /**
  * Manages the WebSocket connection to Hubitat's event socket and provides
@@ -27,8 +36,10 @@ class HubitatService {
 		hostname: string;
 		username: string;
 		password: string;
+		cookie?: string;
 		controller: AbortController;
 	} | null = null;
+	private readonly retryAfter = new Map<string, number>();
 	private reconnectDelay = MIN_RECONNECT_DELAY;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -73,30 +84,42 @@ class HubitatService {
 			const url = new URL(hostname);
 			const wsUrl = new URL("/eventsocket", url.origin);
 			wsUrl.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-			let cookie: string | undefined;
-			if (username && password) {
+			// Keep the hub's cooldown even if settings change while we're waiting.
+			const remaining = (this.retryAfter.get(url.origin) ?? 0) - Date.now();
+			if (remaining > 0) {
+				this.scheduleReconnect(url.origin);
+				return;
+			}
+			this.retryAfter.delete(url.origin);
+			const reusedSession = !!connection.cookie;
+			if (username && password && !connection.cookie) {
 				const response = await fetch(new URL("/login", url.origin), {
 					method: "POST",
 					body: new URLSearchParams({ username, password }),
 					redirect: "manual",
 					signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CONNECTION_TIMEOUT)]),
 				});
-				cookie = response.headers.getSetCookie()
+				const cookie = response.headers.getSetCookie()
 					.map((header) => header.split(";", 1)[0])
 					.find((pair) => pair.startsWith("HUBSESSION=") && pair.length > "HUBSESSION=".length);
 				await response.body?.cancel();
 				if (controller.signal.aborted) return;
 				if (response.status === 429 || response.status >= 500) {
 					streamDeck.logger.warn(`HubitatService: hub login temporarily unavailable (HTTP ${response.status})`);
-					this.scheduleReconnect();
+					if (response.status === 429) {
+						this.retryAfter.set(url.origin, Date.now() + retryDelay(response.headers.get("retry-after")));
+					}
+					this.scheduleReconnect(url.origin);
 					return;
 				}
 				if (response.status < 300 || response.status >= 400 || !cookie) {
 					streamDeck.logger.warn("HubitatService: hub login failed; check the hub username and password in Global Settings");
 					return;
 				}
+				connection.cookie = cookie;
 			}
 
+			const cookie = connection.cookie;
 			streamDeck.logger.info(`HubitatService: connecting to ${wsUrl}`);
 			const ws = new WebSocket(wsUrl, {
 				handshakeTimeout: CONNECTION_TIMEOUT,
@@ -104,10 +127,27 @@ class HubitatService {
 			});
 			this.ws = ws;
 			let stableTimer: ReturnType<typeof setTimeout> | undefined;
+			let authRejected = false;
+
+			ws.on("unexpected-response", (_, response) => {
+				const status = response.statusCode ?? 0;
+				const location = response.headers.location ?? "";
+				authRejected = status === 401 || status === 403 ||
+					(status >= 300 && status < 400 && /\/login(?:[/?#]|$)/i.test(location));
+				if (this.ws === ws) {
+					streamDeck.logger.warn(`HubitatService: event socket handshake failed (HTTP ${status})`);
+					if (status === 429) {
+						this.retryAfter.set(url.origin, Date.now() + retryDelay(response.headers["retry-after"] ?? null));
+					}
+				}
+				// Handling unexpected-response makes us responsible for ending the handshake.
+				response.destroy();
+				ws.terminate();
+			});
 
 			ws.on("open", () => {
 				if (this.ws !== ws) return;
-				this.resetHeartbeat();
+				this.resetHeartbeat(ws);
 				// Hubitat can accept the upgrade and immediately close an unauthorized socket.
 				stableTimer = setTimeout(() => {
 					if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
@@ -124,9 +164,13 @@ class HubitatService {
 				}, STABLE_CONNECTION_DELAY);
 			});
 
+			ws.on("pong", () => {
+				if (this.ws === ws) this.resetHeartbeat(ws);
+			});
+
 			ws.on("message", (raw: WebSocket.RawData) => {
 				if (this.ws !== ws) return;
-				this.resetHeartbeat();
+				this.resetHeartbeat(ws);
 				try {
 					const event = JSON.parse(raw.toString()) as HubitatDeviceEvent;
 					for (const listener of this.listeners) {
@@ -143,11 +187,16 @@ class HubitatService {
 				this.ws = null;
 				this.clearHeartbeat();
 				streamDeck.logger.info(`HubitatService: WebSocket closed (${code}${reason.length ? ` ${reason}` : ""})`);
-				if (code === 1008 && !cookie) {
-					streamDeck.logger.warn("HubitatService: event socket requires a hub login; enter the hub username and password in Global Settings");
-					return;
+				if (code === 1008 || authRejected) {
+					if (!cookie) {
+						streamDeck.logger.warn("HubitatService: event socket requires a hub login; enter the hub username and password in Global Settings");
+						return;
+					}
+					connection.cookie = undefined;
+					// Refresh an expired session promptly, but avoid a loop if even a new login fails.
+					if (!reusedSession) this.retryAfter.set(url.origin, Date.now() + LOGIN_COOLDOWN);
 				}
-				this.scheduleReconnect();
+				this.scheduleReconnect(url.origin);
 			});
 
 			ws.on("error", (err: Error) => {
@@ -262,23 +311,18 @@ class HubitatService {
 		}
 	}
 
-	/**
-	 * Reset the heartbeat watchdog timer. If no message arrives within
-	 * HEARTBEAT_TIMEOUT ms, force-close the connection to trigger reconnect.
-	 * This is the primary fix for the sleep/wake zombie connection bug.
-	 */
-	private resetHeartbeat(): void {
+	/** Probe quiet sockets before treating them as disconnected. */
+	private resetHeartbeat(ws: WebSocket): void {
 		this.clearHeartbeat();
 		this.heartbeatTimer = setTimeout(() => {
-			streamDeck.logger.warn("HubitatService: heartbeat timeout — forcing reconnect");
-			if (this.ws) {
-				try {
-					this.ws.terminate();
-				} catch {
-					// Ignore
-				}
-			}
-		}, HEARTBEAT_TIMEOUT);
+			if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+			ws.ping();
+			this.heartbeatTimer = setTimeout(() => {
+				if (this.ws !== ws) return;
+				streamDeck.logger.warn("HubitatService: heartbeat timeout — forcing reconnect");
+				ws.terminate();
+			}, PONG_TIMEOUT);
+		}, PING_INTERVAL);
 	}
 
 	private clearHeartbeat(): void {
@@ -289,9 +333,11 @@ class HubitatService {
 	}
 
 	/** Schedule a reconnect with exponential backoff. */
-	private scheduleReconnect(): void {
+	private scheduleReconnect(origin?: string): void {
 		this.clearReconnectTimer();
-		const delay = this.reconnectDelay;
+		const minDelay = origin ? (this.retryAfter.get(origin) ?? 0) - Date.now() : 0;
+		// Longer waits are rechecked in openEventSocket to avoid Node timer overflow.
+		const delay = Math.min(2_147_483_647, Math.max(this.reconnectDelay, minDelay));
 		this.reconnectDelay = Math.min(this.reconnectDelay * 2, MAX_RECONNECT_DELAY);
 
 		streamDeck.logger.info(`HubitatService: reconnecting in ${delay}ms`);

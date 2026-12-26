@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "rollup -c",
+    "test": "node --test tests/hubitat-service.test.mjs",
     "watch": "rollup -c -w"
   },
   "dependencies": {
