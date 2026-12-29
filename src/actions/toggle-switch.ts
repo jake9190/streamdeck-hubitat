@@ -47,7 +47,7 @@ export class ToggleSwitch extends SingletonAction<ToggleSwitchSettings> {
 		if (!state) return;
 
 		const newState = state.switchState === "on" ? "off" : "on";
-		await hubitatService.sendCommand(global.hostname, global.access_token, ev.payload.settings.device, newState);
+		if (!await hubitatService.sendCommand(global.hostname, global.access_token, ev.payload.settings.device, newState)) return ev.action.showAlert();
 		state.switchState = newState;
 		await updateInstanceImage(ev.action, state);
 	}

@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
@@ -127,4 +127,44 @@ test("a rejected fresh session does not trigger a rapid login loop", async t => 
 	h.tick(1);
 	await h.connected();
 	assert.deepEqual(h.cookies, ["HUBSESSION=1", "HUBSESSION=2"]);
+});
+
+test("wake replaces the sleeping socket, reuses login and refreshes once", async t => {
+	const h = await hub(t);
+	await h.connected();
+	h.tick(1000);
+	let refreshed = 0;
+	const listener = async () => { refreshed++; };
+	service.onReconnect(listener);
+	t.after(() => service.reconnectListeners.splice(service.reconnectListeners.indexOf(listener), 1));
+	service.onWake();
+	await h.waiting();
+	service.onWake();
+	h.tick(2000);
+	await h.connected();
+	h.tick(1000);
+	assert.equal(refreshed, 1);
+	assert.deepEqual(h.cookies, ["HUBSESSION=1", "HUBSESSION=1"]);
+});
+
+test("wake respects login cooldown and refreshes after delayed startup", async t => {
+	const h = await hub(t, { limit: { "Retry-After": "120" } });
+	await h.waiting();
+	service.onWake();
+	h.tick(119999);
+	assert.equal(h.logins, 1);
+	assert.equal(service.needsFallbackPoll(), true);
+	h.tick(1);
+	await h.connected();
+	h.tick(1000);
+	assert.equal(service.needsFallbackPoll(), false);
+});
+
+test("failed commands have a deadline and are never replayed", async t => {
+	const request = t.mock.method(globalThis, "fetch", async (_, options) => {
+		assert.ok(options.signal instanceof AbortSignal);
+		return new Response(null, { status: 503 });
+	});
+	assert.equal(await service.sendCommand("http://localhost", "test", "1", "on"), false);
+	assert.equal(request.mock.callCount(), 1);
 });

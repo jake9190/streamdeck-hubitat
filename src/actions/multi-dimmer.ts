@@ -118,14 +118,14 @@ export class MultiDimmer extends SingletonAction<MultiDimmerSettings> {
 		if (state.switchState === "off") {
 			const initialLevel = parseInt(settings.startingLevel ?? "-1", 10);
 			if (initialLevel > -1) {
-				await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "setLevel", initialLevel);
+				if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "setLevel", initialLevel)) return ev.action.showAlert();
 				state.level = initialLevel;
 			}
-			await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "on");
+			if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "on")) return ev.action.showAlert();
 			state.switchState = "on";
 		} else {
 			const newLevel = Math.min(state.level + 17, 100);
-			await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "setLevel", String(newLevel));
+			if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "setLevel", String(newLevel))) return ev.action.showAlert();
 			state.level = newLevel;
 		}
 
@@ -144,10 +144,10 @@ export class MultiDimmer extends SingletonAction<MultiDimmerSettings> {
 		const newLevel = state.level - 17;
 
 		if (newLevel < 1) {
-			await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "off");
+			if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "off")) return ev.action.showAlert();
 			state.switchState = "off";
 		} else {
-			await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "setLevel", String(newLevel));
+			if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "setLevel", String(newLevel))) return ev.action.showAlert();
 			state.level = newLevel;
 		}
 
@@ -163,7 +163,7 @@ export class MultiDimmer extends SingletonAction<MultiDimmerSettings> {
 		const state = getInstanceState(ev.action.id);
 		if (!state) return;
 
-		await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "off");
+		if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "off")) return ev.action.showAlert();
 		state.switchState = "off";
 		await updateInstanceImage(ev.action, state);
 	}

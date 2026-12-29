@@ -43,7 +43,7 @@ class HubitatService {
 	private reconnectDelay = MIN_RECONNECT_DELAY;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
-	private hasConnectedBefore = false;
+	private refreshAfterConnect = false;
 	private listeners: DeviceEventCallback[] = [];
 	private reconnectListeners: (() => Promise<void>)[] = [];
 
@@ -74,6 +74,18 @@ class HubitatService {
 		this.connection = { hostname, username, password, controller: new AbortController() };
 		this.reconnectDelay = MIN_RECONNECT_DELAY;
 		void this.openEventSocket();
+	}
+
+	needsFallbackPoll(): boolean {
+		return !!this.connection && this.ws?.readyState !== WebSocket.OPEN;
+	}
+
+	/** Replace a pre-sleep socket without bypassing an active login or retry cooldown. */
+	onWake(): void {
+		if (this.ws?.readyState === WebSocket.OPEN) {
+			streamDeck.logger.info("HubitatService: reconnecting after wake");
+			this.ws.terminate();
+		}
 	}
 
 	private async openEventSocket(): Promise<void> {
@@ -153,14 +165,14 @@ class HubitatService {
 					if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
 					streamDeck.logger.info("HubitatService: WebSocket connected");
 					this.reconnectDelay = MIN_RECONNECT_DELAY;
-					if (this.hasConnectedBefore) {
+					if (this.refreshAfterConnect) {
+						this.refreshAfterConnect = false;
 						for (const listener of this.reconnectListeners) {
 							void listener().catch((err: unknown) => {
 								streamDeck.logger.warn(`HubitatService: reconnect refresh failed: ${err}`);
 							});
 						}
 					}
-					this.hasConnectedBefore = true;
 				}, STABLE_CONNECTION_DELAY);
 			});
 
@@ -174,7 +186,9 @@ class HubitatService {
 				try {
 					const event = JSON.parse(raw.toString()) as HubitatDeviceEvent;
 					for (const listener of this.listeners) {
-						listener(event);
+						void Promise.resolve(listener(event)).catch(err => {
+							streamDeck.logger.warn(`HubitatService: device update failed: ${err}`);
+						});
 					}
 				} catch {
 					streamDeck.logger.warn("HubitatService: failed to parse WS message");
@@ -215,6 +229,7 @@ class HubitatService {
 	disconnect(): void {
 		this.connection?.controller.abort();
 		this.connection = null;
+		this.refreshAfterConnect = false;
 		this.clearHeartbeat();
 		this.clearReconnectTimer();
 
@@ -231,7 +246,7 @@ class HubitatService {
 	async pollDevice(hostname: string, accessToken: string, deviceId: string): Promise<{ switchState: "on" | "off" | "unknown"; level: number; hasLevel: boolean; windowShade?: string }> {
 		const url = `${hostname}/devices/${encodeURIComponent(deviceId)}?access_token=${encodeURIComponent(accessToken)}`;
 		try {
-			const response = await fetch(url);
+			const response = await fetch(url, { signal: AbortSignal.timeout(CONNECTION_TIMEOUT), redirect: "error" });
 			if (!response.ok) {
 				throw new Error(`HTTP ${response.status}`);
 			}
@@ -263,18 +278,21 @@ class HubitatService {
 	}
 
 	/** Send a command to a device via the Maker API. */
-	async sendCommand(hostname: string, accessToken: string, deviceId: string, command: string, value?: string | number): Promise<void> {
+	async sendCommand(hostname: string, accessToken: string, deviceId: string, command: string, value?: string | number): Promise<boolean> {
 		const commandPath = value != null && String(value).length > 0
 			? `${command}/${encodeURIComponent(String(value))}`
 			: command;
 		const url = `${hostname}/devices/${encodeURIComponent(deviceId)}/${commandPath}?access_token=${encodeURIComponent(accessToken)}`;
 		try {
-			const response = await fetch(url);
+			const response = await fetch(url, { signal: AbortSignal.timeout(CONNECTION_TIMEOUT), redirect: "error" });
+			await response.body?.cancel();
 			if (!response.ok) {
 				streamDeck.logger.warn(`HubitatService: sendCommand got HTTP ${response.status} for ${command}`);
 			}
+			return response.ok;
 		} catch (err) {
 			streamDeck.logger.error(`HubitatService: sendCommand failed: ${err}`);
+			return false;
 		}
 	}
 
@@ -283,7 +301,7 @@ class HubitatService {
 		const url = `${hostname}/devices/all?access_token=${encodeURIComponent(accessToken)}`;
 		streamDeck.logger.info(`[getDevices] Fetching: ${hostname}/devices/all`);
 		try {
-			const response = await fetch(url);
+			const response = await fetch(url, { signal: AbortSignal.timeout(CONNECTION_TIMEOUT), redirect: "error" });
 			streamDeck.logger.info(`[getDevices] Response status: ${response.status}`);
 			if (!response.ok) {
 				throw new Error(`HTTP ${response.status}`);
@@ -301,7 +319,7 @@ class HubitatService {
 	async getDeviceAttributes(hostname: string, accessToken: string, deviceId: string): Promise<{ name: string; currentValue: string | number | null }[]> {
 		const url = `${hostname}/devices/${encodeURIComponent(deviceId)}?access_token=${encodeURIComponent(accessToken)}`;
 		try {
-			const response = await fetch(url);
+			const response = await fetch(url, { signal: AbortSignal.timeout(CONNECTION_TIMEOUT), redirect: "error" });
 			if (!response.ok) throw new Error(`HTTP ${response.status}`);
 			const data = (await response.json()) as DeviceResponse;
 			return data.attributes.map((a) => ({ name: a.name, currentValue: a.currentValue }));
@@ -334,6 +352,7 @@ class HubitatService {
 
 	/** Schedule a reconnect with exponential backoff. */
 	private scheduleReconnect(origin?: string): void {
+		this.refreshAfterConnect = true;
 		this.clearReconnectTimer();
 		const minDelay = origin ? (this.retryAfter.get(origin) ?? 0) - Date.now() : 0;
 		// Longer waits are rechecked in openEventSocket to avoid Node timer overflow.

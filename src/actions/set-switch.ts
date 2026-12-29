@@ -45,15 +45,15 @@ export class SetSwitch extends SingletonAction<SetSwitchSettings> {
 		if (settings.action === "setLevel") {
 			const level = parseInt(settings.level, 10);
 			if (level >= 0 && level <= 100) {
-				await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "setLevel", level);
+				if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "setLevel", level)) return ev.action.showAlert();
 				state.level = level;
 			}
 			if (settings.subAction && settings.subAction !== "none") {
-				await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, settings.subAction);
+				if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, settings.subAction)) return ev.action.showAlert();
 				state.switchState = settings.subAction === "on" ? "on" : "off";
 			}
 		} else {
-			await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, settings.action);
+			if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, settings.action)) return ev.action.showAlert();
 			state.switchState = settings.action === "on" ? "on" : "off";
 		}
 

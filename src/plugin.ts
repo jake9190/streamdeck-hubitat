@@ -7,7 +7,7 @@ import { WindowShade } from "./actions/window-shade";
 import { SensorDisplay } from "./actions/sensor-display";
 import { WeatherCurrent } from "./actions/weather-current";
 import { hubitatService } from "./hubitat-service";
-import { handleDeviceEvent, setGlobalSettings, setActionRef, setActionDevice, getInstanceState, updateInstanceImage, getGlobalSettings as getCachedGlobalSettings, isCompositeOrSensor } from "./plugin-state";
+import { handleDeviceEvent, setGlobalSettings, setActionRef, setActionDevice, getGlobalSettings as getCachedGlobalSettings } from "./plugin-state";
 import type { GlobalSettings, HubitatDeviceEvent } from "./types";
 
 // Register all actions
@@ -35,29 +35,7 @@ streamDeck.settings.onDidReceiveGlobalSettings<GlobalSettings>((ev: DidReceiveGl
 			}
 		});
 
-		// Re-poll all visible actions and update their images
-		for (const action of streamDeck.actions) {
-			action.getSettings().then(async (s) => {
-				const device = (s as Record<string, unknown>)?.device;
-				if (typeof device === "string" && device) {
-					setActionRef(action.id, action);
-					setActionDevice(action.id, device);
-					if (isCompositeOrSensor(action.id)) return;
-					try {
-						const result = await hubitatService.pollDevice(settings.hostname, settings.access_token, device);
-						const state = getInstanceState(action.id);
-						if (state) {
-							state.switchState = result.switchState;
-							state.level = result.level;
-							await updateInstanceImage(action, state);
-							streamDeck.logger.info(`[globalSettings] Updated image for action ${action.id} device=${device} switch=${result.switchState} level=${result.level}`);
-						}
-					} catch (err) {
-						streamDeck.logger.warn(`[globalSettings] Failed to poll device ${device}: ${err}`);
-					}
-				}
-			});
-		}
+		refreshVisibleActions();
 	}
 });
 
@@ -67,41 +45,25 @@ hubitatService.onDeviceEvent(async (event: HubitatDeviceEvent) => {
 	await handleDeviceEvent(String(event.deviceId), event.name, event.value);
 });
 
-// After a WebSocket reconnect (e.g. sleep/wake), re-poll all visible actions
-// so stale data is refreshed immediately without waiting for new events.
-hubitatService.onReconnect(async () => {
-	const settings = getCachedGlobalSettings();
-	if (!settings.hostname || !settings.access_token) return;
-	streamDeck.logger.info("[reconnect] Re-polling all visible actions after WebSocket reconnect");
-
+// getSettings emits didReceiveSettings. Each action already polls its own
+// device in that handler, including weather, shades and sensor displays.
+function refreshVisibleActions(): void {
 	for (const action of streamDeck.actions) {
-		const s = await action.getSettings();
-		const device = (s as Record<string, unknown>)?.device;
-		if (typeof device !== "string" || !device) continue;
-
-		setActionRef(action.id, action);
-		setActionDevice(action.id, device);
-
-		if (isCompositeOrSensor(action.id)) {
-			// Composite/sensor actions handle their own polling via onWillAppear;
-			// trigger a settings round-trip to re-invoke their poll logic.
-			await action.setSettings(s);
-			continue;
-		}
-
-		try {
-			const result = await hubitatService.pollDevice(settings.hostname, settings.access_token, device);
-			const state = getInstanceState(action.id);
-			if (state) {
-				state.switchState = result.switchState;
-				state.level = result.level;
-				await updateInstanceImage(action, state);
-				streamDeck.logger.info(`[reconnect] Updated action ${action.id} device=${device} switch=${result.switchState} level=${result.level}`);
-			}
-		} catch (err) {
-			streamDeck.logger.warn(`[reconnect] Failed to poll device ${device}: ${err}`);
-		}
+		void action.getSettings().catch(err => {
+			streamDeck.logger.warn(`Failed to refresh action ${action.id}: ${err}`);
+		});
 	}
+}
+
+streamDeck.system.onSystemDidWakeUp(() => hubitatService.onWake());
+// Maker API can still work while the event socket is waiting for hub login.
+setInterval(() => {
+	if (hubitatService.needsFallbackPoll()) refreshVisibleActions();
+}, 60_000).unref();
+
+hubitatService.onReconnect(async () => {
+	streamDeck.logger.info("[reconnect] Refreshing visible actions");
+	refreshVisibleActions();
 });
 
 // Handle messages from the Property Inspector (e.g., device list requests)
@@ -168,26 +130,6 @@ streamDeck.settings.onDidReceiveSettings(async (ev: DidReceiveSettingsEvent) => 
 	if (settings && typeof settings.device === "string" && settings.device) {
 		setActionRef(ev.action.id, ev.action);
 		setActionDevice(ev.action.id, settings.device);
-
-		// Skip pollDevice/updateInstanceImage for composite and sensor actions
-		if (isCompositeOrSensor(ev.action.id)) return;
-
-		// Poll device and update button image
-		const global = getCachedGlobalSettings();
-		if (global.hostname && global.access_token) {
-			try {
-				const result = await hubitatService.pollDevice(global.hostname, global.access_token, settings.device);
-				const state = getInstanceState(ev.action.id);
-				if (state) {
-					state.switchState = result.switchState;
-					state.level = result.level;
-					await updateInstanceImage(ev.action, state);
-					streamDeck.logger.info(`[didReceiveSettings] Updated image for action ${ev.action.id} device=${settings.device} switch=${result.switchState} level=${result.level}`);
-				}
-			} catch (err) {
-				streamDeck.logger.warn(`[didReceiveSettings] Failed to poll device ${settings.device}: ${err}`);
-			}
-		}
 	}
 });
 

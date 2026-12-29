@@ -97,11 +97,11 @@ export class WindowShade extends SingletonAction<WindowShadeSettings> {
 
 		if (state.shadeState === "opening" || state.shadeState === "closing") {
 			// Stop if moving
-			await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "stopPositionChange");
+			if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "stopPositionChange")) return ev.action.showAlert();
 			state.shadeState = "partially open";
 		} else {
 			// Close
-			await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "close");
+			if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "close")) return ev.action.showAlert();
 			state.shadeState = "closing";
 		}
 
@@ -117,7 +117,7 @@ export class WindowShade extends SingletonAction<WindowShadeSettings> {
 		const state = getInstanceState(ev.action.id);
 		if (!state) return;
 
-		await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "open");
+		if (!await hubitatService.sendCommand(global.hostname, global.access_token, settings.device, "open")) return ev.action.showAlert();
 		state.shadeState = "opening";
 
 		await updateInstanceImage(ev.action, state);
